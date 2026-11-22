@@ -51,3 +51,4 @@ export interface PistonExecuteResponse {
   run: PistonStageResult;
   compile?: PistonStageResult;
 }
+

@@ -22,3 +22,4 @@ startServer().catch((error) => {
   logger.error(error as Error, 'Fatal crash during bootstrapper launch');
   process.exit(1);
 });
+

@@ -11,3 +11,4 @@ recommendationsRouter.use(authMiddleware);
 
 // Define POST /events endpoint
 recommendationsRouter.post('/events', validate(logRecommendationEventSchema), logRecommendationEventController);
+

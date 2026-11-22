@@ -346,3 +346,4 @@ export function rankTutorialVideos(videos: CandidateVideo[], context: ScoringCon
   // Sort candidates by finalScore in descending order
   return scoredVideos.sort((a, b) => b.finalScore - a.finalScore);
 }
+

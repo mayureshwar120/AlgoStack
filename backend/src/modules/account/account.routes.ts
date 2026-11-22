@@ -6,3 +6,4 @@ export const accountRouter = Router();
 
 // Account reset requires authentication
 accountRouter.post('/reset', authMiddleware, resetAccountController);
+

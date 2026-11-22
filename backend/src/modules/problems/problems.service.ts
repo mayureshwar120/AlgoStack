@@ -14,7 +14,7 @@ import {
   CodeLanguage,
   Difficulty,
   ImportStatus,
-} from '../../generated/prisma/enums.js';
+} from '@prisma/client';
 import {
   CreateProblemDTO,
   UpdateProblemDTO,
@@ -1247,3 +1247,4 @@ export const problemsService = {
     };
   },
 };
+

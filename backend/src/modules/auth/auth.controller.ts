@@ -129,3 +129,4 @@ export const exchangeExtensionCodeController = asyncHandler(
     return sendSuccess(res, result, 200, 'Extension authorized successfully');
   }
 );
+

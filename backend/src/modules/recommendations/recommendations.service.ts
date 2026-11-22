@@ -1,6 +1,6 @@
 import { prisma } from '../../utils/prisma.js';
 import { NotFoundError } from '../../utils/errors.js';
-import { RecommendationEventType } from '../../generated/prisma/enums.js';
+import { RecommendationEventType } from '@prisma/client';
 
 export interface LogEventInput {
   problemId: string;
@@ -39,3 +39,4 @@ export const recommendationsService = {
     return event;
   },
 };
+

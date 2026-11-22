@@ -5,7 +5,7 @@ import {
   CodeLanguage,
   NoteType,
   ImportStatus,
-} from '../../generated/prisma/enums.js';
+} from '@prisma/client';
 
 export interface CreateProblemDTO {
   slug: string;
@@ -72,3 +72,4 @@ export interface ProblemImportDTO {
   difficulty: string;
   status?: ImportStatus;
 }
+

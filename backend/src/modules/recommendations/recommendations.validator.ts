@@ -10,3 +10,4 @@ export const logRecommendationEventSchema = z.object({
     query: z.string().trim().max(500).optional(),
   }),
 });
+

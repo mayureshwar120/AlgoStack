@@ -8,3 +8,4 @@ export const sendSuccess = <T>(res: Response, data: T, statusCode: number = 200,
   });
 };
 
+

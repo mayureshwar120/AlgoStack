@@ -625,3 +625,4 @@ test('Video Scorer Unit Tests', async (t) => {
     assert.strictEqual(ranked[0].id, 'java-vid');
   });
 });
+

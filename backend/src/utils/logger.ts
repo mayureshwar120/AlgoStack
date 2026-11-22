@@ -16,3 +16,4 @@ export const logger = pino({
   level: env.NODE_ENV === 'test' ? 'silent' : env.NODE_ENV === 'development' ? 'debug' : 'info',
   transport,
 });
+

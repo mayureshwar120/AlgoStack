@@ -6,7 +6,7 @@ import {
   CodeLanguage,
   NoteType,
   ImportStatus,
-} from '../../generated/prisma/enums.js';
+} from '@prisma/client';
 
 export const getProblemSchema = z.object({
   params: z.object({
@@ -132,3 +132,4 @@ export const importProblemSchema = z.object({
     status: z.nativeEnum(ImportStatus).optional(),
   }),
 });
+

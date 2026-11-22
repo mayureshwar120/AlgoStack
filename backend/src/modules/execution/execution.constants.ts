@@ -34,3 +34,4 @@ export const EXECUTION_LIMITS = {
   RUN_TIMEOUT: 5000,      // 5 seconds
   MAX_OUTPUT_SIZE: 100000, // Limit output characters to keep response clean (approx 100KB)
 };
+

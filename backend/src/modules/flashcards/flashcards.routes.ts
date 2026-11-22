@@ -19,3 +19,4 @@ flashcardsRouter.post('/problems/:problemId/generate', flashcardsController.gene
 
 // Record user review interaction (persists to flashcard_reviews and logs learning_activity)
 flashcardsRouter.post('/review', flashcardsController.recordReview);
+

@@ -18,3 +18,4 @@ export const getHealth = asyncHandler(async (req: Request, res: Response, next: 
     database: dbStatus,
   });
 });
+

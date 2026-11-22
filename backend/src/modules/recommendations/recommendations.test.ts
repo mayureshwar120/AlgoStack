@@ -193,3 +193,4 @@ test('Recommendation Events API Tests', async (t) => {
     assert.strictEqual(jsonResponse.event.userId, targetUserId);
   });
 });
+

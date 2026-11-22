@@ -67,3 +67,4 @@ export const extensionExchangeSchema = z.object({
   query: z.object({}).optional(),
   params: z.object({}).optional(),
 });
+

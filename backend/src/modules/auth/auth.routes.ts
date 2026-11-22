@@ -48,3 +48,4 @@ authRouter.post('/reset', authMiddleware, resetAccountController);
 authRouter.post('/extension/code', authLimiter, authMiddleware, createExtensionCodeController);
 authRouter.post('/extension/exchange', authLimiter, validate(extensionExchangeSchema), exchangeExtensionCodeController);
 
+

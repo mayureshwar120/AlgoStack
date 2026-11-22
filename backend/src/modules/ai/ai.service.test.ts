@@ -66,3 +66,4 @@ Some outro text.`;
     }, /Could not find or parse valid JSON block in response/);
   });
 });
+

@@ -14,3 +14,4 @@ aiRouter.post('/test', validate(testAiSchema), testAiController);
 
 // Define POST /recommend-tutorial route
 aiRouter.post('/recommend-tutorial', validate(recommendTutorialSchema), recommendTutorialController);
+

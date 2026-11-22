@@ -104,3 +104,4 @@ export function buildTutorialRecommendationRuleBased(input: QueryGeneratorInput)
     explanation
   };
 }
+

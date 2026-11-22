@@ -122,3 +122,4 @@ export function calculateStreak(
 
   return { currentStreak, bestStreak };
 }
+

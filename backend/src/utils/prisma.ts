@@ -11,3 +11,4 @@ const adapter = new PrismaPg(pool);
 
 // Initialize PrismaClient with the driver adapter
 export const prisma = new PrismaClient({ adapter }) as PrismaClient;
+
