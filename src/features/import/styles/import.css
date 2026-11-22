@@ -1,0 +1,234 @@
+.import-page-container {
+  max-width: 1000px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.import-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xl);
+}
+
+.import-header {
+  margin-bottom: var(--space-sm);
+}
+
+.import-header h1 {
+  font-size: 2.2rem;
+  margin-bottom: var(--space-sm);
+}
+
+.import-header p {
+  color: var(--color-text-secondary);
+  font-size: 1.1rem;
+  line-height: 1.6;
+}
+
+.import-form-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+}
+
+.import-editor-container {
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: #1e1e1e;
+}
+
+.import-preview-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-xl);
+  align-items: center;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  padding: var(--space-xl);
+}
+
+.import-preview-panel h2 {
+  margin-bottom: var(--space-xs);
+  font-size: 1.35rem;
+}
+
+.import-preview-panel p {
+  max-width: 68ch;
+  color: var(--color-text-secondary);
+}
+
+.import-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+  max-width: 360px;
+}
+
+.import-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--space-md);
+  padding-top: var(--space-xl);
+  border-top: 1px solid var(--color-border);
+}
+
+.status-indicator {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.action-buttons {
+  display: flex;
+  gap: var(--space-md);
+}
+
+.import-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  color: var(--status-error);
+  font-weight: 600;
+}
+
+.text-green { color: var(--status-success); }
+.text-muted { color: var(--color-text-secondary); }
+.text-amber { color: var(--status-warning); }
+
+/* Modal Styles */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 40, 75, 0.4);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: var(--space-lg);
+}
+
+.modal-content {
+  width: 100%;
+  max-width: 660px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  padding: var(--space-2xl);
+  box-shadow: var(--shadow-lg);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin-bottom: var(--space-lg);
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: 1.8rem;
+}
+
+.modal-body {
+  margin-bottom: var(--space-2xl);
+  color: var(--color-text-secondary);
+  line-height: 1.6;
+  font-size: 1.05rem;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-md);
+}
+
+.modal-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-md);
+}
+
+.modal-actions .button {
+  min-width: 116px;
+}
+
+.modal-primary-actions .button {
+  min-width: 190px;
+}
+
+/* Toast Styles */
+.toast-overlay {
+  position: fixed;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2000;
+}
+
+.toast-content {
+  background: var(--color-text-primary);
+  color: white;
+  padding: var(--space-md) var(--space-xl);
+  border-radius: var(--radius-lg);
+  display: flex;
+  align-items: center;
+  gap: var(--space-xl);
+  box-shadow: var(--shadow-lg);
+}
+
+.toast-message {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  font-weight: 600;
+}
+
+.toast-actions {
+  display: flex;
+  gap: var(--space-md);
+}
+
+.toast-actions .button.ghost {
+  border-color: rgba(255, 255, 255, 0.2);
+  color: white;
+}
+
+.toast-actions .button.ghost:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+@media (max-width: 768px) {
+  .import-action-bar {
+    flex-direction: column;
+    gap: var(--space-xl);
+    align-items: stretch;
+  }
+  
+  .action-buttons {
+    flex-direction: column;
+  }
+  
+  .modal-actions {
+    flex-direction: column-reverse;
+    gap: var(--space-lg);
+    align-items: stretch;
+  }
+  
+  .modal-primary-actions {
+    flex-direction: column;
+  }
+  
+  .toast-content {
+    flex-direction: column;
+    width: calc(100vw - 40px);
+    text-align: center;
+  }
+}
