@@ -1,6 +1,6 @@
 import { prisma } from '../../utils/prisma.js';
 import { logger } from '../../utils/logger.js';
-import { BadRequestError, NotFoundError, ForbiddenError } from '../../utils/errors.js';
+import { BadRequestError, NotFoundError, ForbiddenError, ServiceUnavailableError } from '../../utils/errors.js';
 import { AiService } from '../ai/ai.service.js';
 import { learningRepository } from '../learning/learning.repository.js';
 import type {
@@ -43,16 +43,27 @@ const STOP_WORDS = new Set([
 
 export class FlashcardsService {
   private aiService = new AiService();
+  private pendingInitialGenerations = new Map<string, Promise<FlashcardItemDTO[]>>();
+  private pendingAddGenerations = new Map<
+    string,
+    Promise<{ cards: FlashcardItemDTO[]; totalCards: number; addedCount: number }>
+  >();
 
   /**
-   * Ensures the 12 standard topic decks exist in the database.
+   * Ensures the 12 standard topic decks exist in the database using a single read + batch insert.
    */
   async ensureDefaultDecks(): Promise<void> {
-    for (const deck of STANDARD_DECKS) {
-      await prisma.flashcardDeck.upsert({
-        where: { id: deck.id },
-        update: { name: deck.name, iconName: deck.iconName },
-        create: { id: deck.id, name: deck.name, iconName: deck.iconName },
+    const existing = await prisma.flashcardDeck.findMany({
+      where: { id: { in: STANDARD_DECKS.map((d) => d.id) } },
+      select: { id: true },
+    });
+    const existingIds = new Set(existing.map((d) => d.id));
+    const missingDecks = STANDARD_DECKS.filter((d) => !existingIds.has(d.id));
+
+    if (missingDecks.length > 0) {
+      await prisma.flashcardDeck.createMany({
+        data: missingDecks,
+        skipDuplicates: true,
       });
     }
   }
@@ -236,13 +247,15 @@ export class FlashcardsService {
   /**
    * Fetches flashcards for a specific problem.
    * If cards already exist in the database, returns them directly (NO regeneration).
-   * If 0 cards exist, generates the initial exact 25-card set, saves it to PostgreSQL, and returns it.
+   * If 0 cards exist, generates the initial exact card set (default 25), saves it to PostgreSQL, and returns it.
    */
   async getProblemCards(
     userId: string,
     problemIdOrSlug: string,
-    deckId?: string
+    deckId?: string,
+    targetCount: number = 25
   ): Promise<{ problem: { id: string; title: string; slug: string; difficulty: string }; deck: { id: string; name: string }; cards: FlashcardItemDTO[]; totalCards: number }> {
+    const normalizedTarget = Math.min(25, Math.max(1, Math.floor(targetCount)));
     const problem = await this.resolveProblem(problemIdOrSlug, userId);
     const tags = problem.tags.map((t) => t.tag.name);
     const problemContext: ProblemSemanticInput = {
@@ -290,13 +303,21 @@ export class FlashcardsService {
       };
     }
 
-    // If 0 cards exist: generate the initial 25 cards
-    logger.info(
-      { userId, problemId: problem.id, slug: problem.slug },
-      '[Flashcards] No cards found in PostgreSQL. Generating initial 25 cards...'
-    );
+    // Coalesce concurrent initial-generation requests for the same (userId, problemId)
+    const inflightKey = `${userId}:${problem.id}`;
+    let generationPromise = this.pendingInitialGenerations.get(inflightKey);
+    if (!generationPromise) {
+      logger.info(
+        { userId, problemId: problem.id, slug: problem.slug, targetCount: normalizedTarget },
+        '[Flashcards] No cards found in PostgreSQL. Generating initial flashcards...'
+      );
+      generationPromise = this.generateCardsBatch(userId, problem, activeDeckId, 0, normalizedTarget).finally(() => {
+        this.pendingInitialGenerations.delete(inflightKey);
+      });
+      this.pendingInitialGenerations.set(inflightKey, generationPromise);
+    }
 
-    const generated = await this.generateCardsBatch(userId, problem, activeDeckId, 0, 25);
+    const generated = await generationPromise;
     const deck = await prisma.flashcardDeck.findUnique({ where: { id: activeDeckId } });
 
     return {
@@ -316,72 +337,187 @@ export class FlashcardsService {
   }
 
   /**
-   * "Add More Cards" action: Generates +25 new cards up to 100 max.
+   * "Add More Cards" action: Generates +N (default 25) new cards up to 100 max.
    * Existing cards are NEVER replaced.
    */
-  async addMoreCards(userId: string, problemIdOrSlug: string): Promise<{ cards: FlashcardItemDTO[]; totalCards: number; addedCount: number }> {
+  async addMoreCards(
+    userId: string,
+    problemIdOrSlug: string,
+    requestedCount: number = 25
+  ): Promise<{ cards: FlashcardItemDTO[]; totalCards: number; addedCount: number }> {
+    const normalizedRequested = Math.min(25, Math.max(1, Math.floor(requestedCount)));
     const problem = await this.resolveProblem(problemIdOrSlug, userId);
 
-    const existingCards = await prisma.flashcard.findMany({
-      where: {
-        problemId: problem.id,
-        userId,
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    const currentCount = existingCards.length;
-
-    if (currentCount >= 100) {
-      throw new BadRequestError('Maximum limit of 100 cards reached for this problem. No more cards can be added.');
+    const inflightKey = `${userId}:${problem.id}`;
+    const existingInflight = this.pendingAddGenerations.get(inflightKey);
+    if (existingInflight) {
+      return existingInflight;
     }
 
-    const tags = problem.tags.map((t) => t.tag.name);
-    const problemContext: ProblemSemanticInput = {
-      title: problem.title,
-      slug: problem.slug,
-      tags,
-      description: problem.description,
-      constraints: problem.constraints,
-      intelligence: problem.intelligence,
-      userSolution: problem.solutions?.[0]?.sourceCode,
-    };
-    const matchedDecks = this.matchDecksForProblem(tags, problem.intelligence?.coreIdeaPattern, problemContext);
-    const activeDeckId = matchedDecks[0] || 'arrays';
+    const runAdd = async () => {
+      const existingCards = await prisma.flashcard.findMany({
+        where: {
+          problemId: problem.id,
+          userId,
+        },
+        orderBy: { createdAt: 'asc' },
+      });
 
-    const existingQuestions = existingCards.map((c) => c.question);
+      const currentCount = existingCards.length;
 
-    logger.info(
-      { userId, problemId: problem.id, currentCount, targetBatch: 25 },
-      '[Flashcards] Adding +25 more cards...'
-    );
+      if (currentCount >= 100) {
+        throw new BadRequestError('Maximum limit of 100 cards reached for this problem. No more cards can be added.');
+      }
 
-    const newCards = await this.generateCardsBatch(
-      userId,
-      problem,
-      activeDeckId,
-      currentCount,
-      25,
-      existingQuestions
-    );
+      const batchTarget = Math.min(normalizedRequested, 100 - currentCount);
 
-    const allCards = await prisma.flashcard.findMany({
-      where: {
-        problemId: problem.id,
+      const tags = problem.tags.map((t) => t.tag.name);
+      const problemContext: ProblemSemanticInput = {
+        title: problem.title,
+        slug: problem.slug,
+        tags,
+        description: problem.description,
+        constraints: problem.constraints,
+        intelligence: problem.intelligence,
+        userSolution: problem.solutions?.[0]?.sourceCode,
+      };
+      const matchedDecks = this.matchDecksForProblem(tags, problem.intelligence?.coreIdeaPattern, problemContext);
+      const activeDeckId = matchedDecks[0] || 'arrays';
+
+      const existingQuestions = existingCards.map((c) => c.question);
+
+      logger.info(
+        { userId, problemId: problem.id, currentCount, targetBatch: batchTarget },
+        '[Flashcards] Adding more cards...'
+      );
+
+      const newCards = await this.generateCardsBatch(
         userId,
-      },
-      orderBy: { createdAt: 'asc' },
-    });
+        problem,
+        activeDeckId,
+        currentCount,
+        batchTarget,
+        existingQuestions
+      );
 
-    return {
-      cards: allCards.map((c) => this.mapCardToDTO(c)),
-      totalCards: allCards.length,
-      addedCount: newCards.length,
+      const allCards = await prisma.flashcard.findMany({
+        where: {
+          problemId: problem.id,
+          userId,
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      return {
+        cards: allCards.map((c) => this.mapCardToDTO(c)),
+        totalCards: allCards.length,
+        addedCount: newCards.length,
+      };
     };
+
+    const addPromise = runAdd().finally(() => {
+      this.pendingAddGenerations.delete(inflightKey);
+    });
+    this.pendingAddGenerations.set(inflightKey, addPromise);
+    return addPromise;
   }
 
   /**
-   * Core AI generation and validation pipeline for a batch of 25 cards.
+   * Generates a single chunk of cards from Gemini AI outside any database transaction.
+   */
+  private async requestAiCardChunk(
+    problem: any,
+    batchNumber: number,
+    requestCount: number,
+    excludeQuestions: string[],
+    chunkFocusDirective?: string
+  ): Promise<RawFlashcardAiItem[]> {
+    const prompt = this.buildAiPrompt(
+      problem,
+      batchNumber,
+      requestCount,
+      excludeQuestions,
+      chunkFocusDirective
+    );
+
+    const parsed = await this.aiService.generateJson<{ cards?: RawFlashcardAiItem[] }>(
+      prompt,
+      undefined,
+      { timeoutMs: 20000, totalBudgetMs: 45000 }
+    );
+
+    if (!parsed || !Array.isArray(parsed.cards)) {
+      throw new Error('AI response did not contain a valid "cards" array');
+    }
+
+    return parsed.cards;
+  }
+
+  /**
+   * Appends validated, non-duplicate cards into the in-memory collector up to targetCount.
+   */
+  private collectValidatedCards(
+    rawCards: RawFlashcardAiItem[],
+    problem: any,
+    deckId: string,
+    userId: string,
+    targetCount: number,
+    validCards: FlashcardItemDTO[],
+    allSeenQuestions: Set<string>
+  ): void {
+    const fallbackCode = this.extractFallbackCode(problem);
+
+    for (const rawCard of rawCards) {
+      if (validCards.length >= targetCount) break;
+
+      const validated = this.validateAndSanitizeCard(rawCard, problem);
+      if (!validated) continue;
+
+      const normalizedQ = this.normalizeQuestion(validated.question);
+      if (!normalizedQ) continue;
+
+      let isDuplicate = false;
+      for (const seen of allSeenQuestions) {
+        if (this.isDuplicateQuestion(normalizedQ, seen)) {
+          isDuplicate = true;
+          break;
+        }
+      }
+
+      if (isDuplicate) {
+        logger.info({ question: validated.question }, '[Flashcards] Duplicate question detected and discarded');
+        continue;
+      }
+
+      allSeenQuestions.add(normalizedQ);
+
+      const codeSnippets: CodeSnippets = {
+        cpp: validated.code?.cpp || fallbackCode.cpp,
+        python: validated.code?.python || fallbackCode.python,
+        java: validated.code?.java || fallbackCode.java,
+        c: validated.code?.c || fallbackCode.c,
+      };
+
+      validCards.push({
+        id: '',
+        deckId,
+        problemId: problem.id,
+        userId,
+        question: validated.question,
+        answer: validated.answer,
+        category: validated.category,
+        difficulty: validated.difficulty || 'MODERATE',
+        timeComplexity: validated.timeComplexity || 'O(N)',
+        spaceComplexity: validated.spaceComplexity || 'O(1)',
+        code: codeSnippets,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * Core AI generation and validation pipeline for a batch of targetCount cards (default 25).
+   * All external AI calls execute strictly BEFORE any database transaction.
    */
   private async generateCardsBatch(
     userId: string,
@@ -393,129 +529,178 @@ export class FlashcardsService {
   ): Promise<FlashcardItemDTO[]> {
     await this.ensureDefaultDecks();
 
-    const batchNumber = Math.floor(existingCount / 25) + 1; // 1, 2, 3, or 4
+    const batchNumber = Math.floor(existingCount / 25) + 1;
     const validCards: FlashcardItemDTO[] = [];
-    const allSeenQuestions = new Set<string>(excludeQuestions.map((q) => this.normalizeQuestion(q)));
+    const allSeenQuestions = new Set<string>(excludeQuestions.map((q) => this.normalizeQuestion(q)).filter(Boolean));
+    const promptExclusions = [...excludeQuestions];
 
-    let attempts = 0;
-    const maxAttempts = 3;
+    // Split larger batches into smaller, fast AI sub-requests (max ~9 cards per request)
+    // with complementary focus areas to avoid Gemini timeouts and minimize duplicates.
+    const chunkFocusDirectives = [
+      'SUB-BATCH FOCUS: Cover CONCEPT, LOGIC, ALGORITHM_REASONING, and PARAMETER_UNDERSTANDING.',
+      'SUB-BATCH FOCUS: Cover DRY_RUN, CODE_UNDERSTANDING, INPUT_OUTPUT, and COMPLEXITY.',
+      'SUB-BATCH FOCUS: Cover EDGE_CASES, PATTERN_RECOGNITION, MISTAKE_PREVENTION, and ALTERNATIVE_REASONING.',
+    ];
 
-    while (validCards.length < targetCount && attempts < maxAttempts) {
-      attempts++;
-      const neededCount = targetCount - validCards.length;
+    const chunkPlan: Array<{ count: number; directive?: string }> = [];
+    if (targetCount <= 8) {
+      chunkPlan.push({ count: Math.min(10, targetCount + 1) });
+    } else if (targetCount <= 16) {
+      const half = Math.ceil(targetCount / 2) + 1;
+      chunkPlan.push({ count: half, directive: chunkFocusDirectives[0] });
+      chunkPlan.push({ count: half, directive: chunkFocusDirectives[1] });
+    } else {
+      chunkPlan.push({ count: 9, directive: chunkFocusDirectives[0] });
+      chunkPlan.push({ count: 9, directive: chunkFocusDirectives[1] });
+      chunkPlan.push({ count: Math.max(9, targetCount - 16), directive: chunkFocusDirectives[2] });
+    }
 
-      logger.info(
-        { problem: problem.title, batchNumber, attempt: attempts, neededCount },
-        '[Flashcards] Requesting cards batch from Gemini AI'
+    // Run planned chunks with bounded concurrency (2 at a time) outside any DB transaction
+    const CONCURRENCY = 2;
+    for (let i = 0; i < chunkPlan.length && validCards.length < targetCount; i += CONCURRENCY) {
+      const slice = chunkPlan.slice(i, i + CONCURRENCY);
+      const results = await Promise.allSettled(
+        slice.map((chunk) =>
+          this.requestAiCardChunk(
+            problem,
+            batchNumber,
+            chunk.count,
+            promptExclusions.slice(0, 50),
+            chunk.directive
+          )
+        )
       );
 
-      const prompt = this.buildAiPrompt(problem, batchNumber, neededCount, Array.from(allSeenQuestions));
-
-      let parsed: { cards?: RawFlashcardAiItem[] } | null = null;
-      try {
-        parsed = await this.aiService.generateJson<{ cards?: RawFlashcardAiItem[] }>(prompt);
-      } catch (err: any) {
-        logger.error({ error: err?.message }, '[Flashcards] AI generation call failed');
-        if (attempts >= maxAttempts && validCards.length === 0) {
-          throw new BadRequestError('Unable to generate additional cards right now. Try again.');
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          this.collectValidatedCards(
+            res.value,
+            problem,
+            deckId,
+            userId,
+            targetCount,
+            validCards,
+            allSeenQuestions
+          );
+          for (const c of validCards) {
+            if (!promptExclusions.includes(c.question)) {
+              promptExclusions.push(c.question);
+            }
+          }
+        } else {
+          logger.warn(
+            { error: res.reason?.message || res.reason, problem: problem.title },
+            '[Flashcards] Sub-batch AI chunk failed'
+          );
         }
-        continue;
       }
+    }
 
-      if (!parsed || !Array.isArray(parsed.cards)) {
-        logger.warn('[Flashcards] AI response did not contain a valid "cards" array, retrying...');
-        continue;
-      }
+    // Top-up loop if validation/deduplication left fewer than targetCount cards
+    let topUpAttempts = 0;
+    const maxTopUpAttempts = 3;
+    while (validCards.length < targetCount && topUpAttempts < maxTopUpAttempts) {
+      topUpAttempts++;
+      const needed = targetCount - validCards.length;
+      const requestCount = Math.min(10, needed + 2);
 
-      for (const rawCard of parsed.cards) {
-        if (validCards.length >= targetCount) break;
+      logger.info(
+        { problem: problem.title, batchNumber, topUpAttempt: topUpAttempts, needed, requestCount },
+        '[Flashcards] Requesting top-up cards from Gemini AI'
+      );
 
-        const validated = this.validateAndSanitizeCard(rawCard, problem);
-        if (!validated) continue;
-
-        const normalizedQ = this.normalizeQuestion(validated.question);
-
-        // Duplicate detection: check normalized exact match & token overlap
-        let isDuplicate = false;
-        for (const seen of allSeenQuestions) {
-          if (this.isDuplicateQuestion(normalizedQ, seen)) {
-            isDuplicate = true;
-            break;
+      try {
+        const rawCards = await this.requestAiCardChunk(
+          problem,
+          batchNumber,
+          requestCount,
+          promptExclusions.slice(-50)
+        );
+        this.collectValidatedCards(
+          rawCards,
+          problem,
+          deckId,
+          userId,
+          targetCount,
+          validCards,
+          allSeenQuestions
+        );
+        for (const c of validCards) {
+          if (!promptExclusions.includes(c.question)) {
+            promptExclusions.push(c.question);
           }
         }
-
-        if (isDuplicate) {
-          logger.info({ question: validated.question }, '[Flashcards] Duplicate question detected and discarded');
-          continue;
-        }
-
-        allSeenQuestions.add(normalizedQ);
-
-        // Prepare code snippet
-        const fallbackCode = this.extractFallbackCode(problem);
-        const codeSnippets: CodeSnippets = {
-          cpp: validated.code?.cpp || fallbackCode.cpp,
-          python: validated.code?.python || fallbackCode.python,
-          java: validated.code?.java || fallbackCode.java,
-          c: validated.code?.c || fallbackCode.c,
-        };
-
-        const cardDto: FlashcardItemDTO = {
-          id: '',
-          deckId,
-          problemId: problem.id,
-          userId,
-          question: validated.question,
-          answer: validated.answer,
-          category: validated.category,
-          difficulty: validated.difficulty || 'MODERATE',
-          timeComplexity: validated.timeComplexity || 'O(N)',
-          spaceComplexity: validated.spaceComplexity || 'O(1)',
-          code: codeSnippets,
-          createdAt: new Date().toISOString(),
-        };
-
-        validCards.push(cardDto);
+      } catch (err: any) {
+        logger.error({ error: err?.message, topUpAttempt: topUpAttempts }, '[Flashcards] AI top-up call failed');
       }
     }
 
     if (validCards.length < targetCount) {
       logger.error(
         { problem: problem.title, collected: validCards.length, required: targetCount },
-        '[Flashcards] Failed to collect exactly 25 valid cards after retries'
+        '[Flashcards] Failed to collect target valid cards after retries; aborting before DB insert'
       );
-      throw new BadRequestError('Unable to generate complete flashcard set right now. Try again.');
+      throw new ServiceUnavailableError('Unable to generate complete flashcard set right now. Please try again.');
     }
 
-    // Slice exactly to targetCount
+    // Slice strictly to targetCount
     const finalBatch = validCards.slice(0, targetCount);
 
-    // Save permanently to PostgreSQL in a transaction
+    // Persist to PostgreSQL ONLY after all cards are generated & validated,
+    // using a single batch insert inside a fast atomic transaction (no AI calls inside).
     const savedCards = await prisma.$transaction(async (tx) => {
-      const created = [];
-      for (const card of finalBatch) {
-        const dbCard = await tx.flashcard.create({
-          data: {
-            deckId: card.deckId,
-            problemId: card.problemId,
-            userId: card.userId,
-            question: card.question,
-            answer: card.answer,
-            category: card.category,
-            difficulty: card.difficulty,
-            timeComplexity: card.timeComplexity,
-            spaceComplexity: card.spaceComplexity,
-            codeSnippets: card.code as any,
-          },
-        });
-        created.push(this.mapCardToDTO(dbCard));
+      const existingInDb = await tx.flashcard.findMany({
+        where: { problemId: problem.id, userId },
+        select: { question: true },
+      });
+
+      if (existingCount === 0 && existingInDb.length >= targetCount) {
+        return [];
       }
-      return created;
+
+      const dbSeenQuestions = existingInDb.map((c) => this.normalizeQuestion(c.question));
+      const remainingCapacity = Math.max(0, 100 - existingInDb.length);
+
+      const toInsert = finalBatch
+        .filter((card) => {
+          const normQ = this.normalizeQuestion(card.question);
+          return !dbSeenQuestions.some((seen) => this.isDuplicateQuestion(normQ, seen));
+        })
+        .slice(0, remainingCapacity);
+
+      if (toInsert.length === 0) {
+        return [];
+      }
+
+      const createdRows = await tx.flashcard.createManyAndReturn({
+        data: toInsert.map((card) => ({
+          deckId: card.deckId,
+          problemId: card.problemId,
+          userId: card.userId,
+          question: card.question,
+          answer: card.answer,
+          category: card.category,
+          difficulty: card.difficulty,
+          timeComplexity: card.timeComplexity,
+          spaceComplexity: card.spaceComplexity,
+          codeSnippets: card.code as any,
+        })),
+      });
+
+      return createdRows.map((dbCard) => this.mapCardToDTO(dbCard));
     });
+
+    if (savedCards.length === 0 && existingCount === 0) {
+      const reloaded = await prisma.flashcard.findMany({
+        where: { problemId: problem.id, userId },
+        orderBy: { createdAt: 'asc' },
+      });
+      return reloaded.map((c) => this.mapCardToDTO(c));
+    }
 
     logger.info(
       { problem: problem.title, count: savedCards.length },
-      '[Flashcards] Successfully saved 25 cards to PostgreSQL'
+      '[Flashcards] Successfully saved cards to PostgreSQL'
     );
 
     return savedCards;
@@ -524,7 +709,13 @@ export class FlashcardsService {
   /**
    * Builds the comprehensive prompt for Gemini AI ensuring all important parameters are covered.
    */
-  private buildAiPrompt(problem: any, batchNumber: number, neededCount: number, excludeQuestionSummaries: string[]): string {
+  private buildAiPrompt(
+    problem: any,
+    batchNumber: number,
+    neededCount: number,
+    excludeQuestionSummaries: string[],
+    chunkFocusDirective?: string
+  ): string {
     const rawTags = (problem.tags || []).map((t: any) => t.tag?.name || t.tag || t);
     const tags = rawTags.join(', ');
     const intuition = problem.intelligence?.coreIdeaIntuition || '';
@@ -662,6 +853,7 @@ ${solutionCode ? `- Reference Solution Code:\n${solutionCode.slice(0, 1500)}` : 
 ${semanticDirective}
 
 ${batchFocus}
+${chunkFocusDirective ? `\n${chunkFocusDirective}\n` : ''}
 ${exclusionBlock}
 
 CRITICAL RULES:
@@ -677,7 +869,7 @@ CRITICAL RULES:
    - Every single card must cover a distinct aspect, parameter, edge-case, line of code, or dry run.
 4. CATEGORIES: Each card must have one valid category from:
    ["CONCEPT", "LOGIC", "ALGORITHM_REASONING", "PARAMETER_UNDERSTANDING", "DRY_RUN", "CODE_UNDERSTANDING", "EDGE_CASES", "INPUT_OUTPUT", "COMPLEXITY", "PATTERN_RECOGNITION", "MISTAKE_PREVENTION", "ALTERNATIVE_REASONING"]
-5. CODE SNIPPETS: Provide clean, concise code snippets for the answer in: cpp, python, java, c.
+5. CODE SNIPPETS: Provide concise, focused code snippets (3-10 lines showing the key logic, without full boilerplate) for the answer in: cpp, python, java, c.
 6. OUTPUT FORMAT: Output valid JSON ONLY. No markdown conversational chatter.
 
 Strict JSON Output Schema:

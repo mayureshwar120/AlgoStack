@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { env } from '../../utils/env.js';
 import { logger } from '../../utils/logger.js';
-import { InternalServerError } from '../../utils/errors.js';
+import { InternalServerError, ServiceUnavailableError } from '../../utils/errors.js';
 import { CandidateVideo } from './videoScorer.js';
 
 /**
@@ -86,8 +86,9 @@ export function parseGeminiJsonResponse(text: string): any {
 export class AiService {
   private ai: GoogleGenAI;
   private defaultModel = 'gemini-3.5-flash-lite';
-  private fallbackModels = ['gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
-  private readonly requestTimeoutMs = 45000;
+  private fallbackModels = ['gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.6-flash'];
+  private readonly requestTimeoutMs = 25000;
+  private readonly defaultTotalBudgetMs = 60000;
 
   constructor() {
     this.ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
@@ -95,87 +96,99 @@ export class AiService {
 
   /**
    * Helper to execute an async AI operation with a strict timeout and AbortSignal.
-   * Prevents hanging requests indefinitely.
+   * Prevents hanging requests indefinitely and cleans up timers reliably.
    */
   private async executeWithTimeout<T>(
     operation: (abortSignal: AbortSignal) => Promise<T>,
     timeoutMs: number = this.requestTimeoutMs
   ): Promise<T> {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, timeoutMs);
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`AI request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
 
     try {
-      return await Promise.race([
-        operation(controller.signal),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`AI request timed out after ${timeoutMs}ms`)), timeoutMs)
-        ),
-      ]);
+      return await Promise.race([operation(controller.signal), timeoutPromise]);
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
   /**
-   * Robust generation helper with automatic model fallback and transient retry logic.
-   * Gracefully handles 503 (high demand) and 429 (rate limit) errors.
+   * Robust generation helper with automatic model fallback and bounded total time budget.
+   * Immediately falls back to the next model on timeout, 503, 429, or invalid/truncated output.
    */
-  private async generateContentWithFallback(
+  private async generateContentWithFallback<T = string>(
     contents: string,
     options: {
       responseMimeType?: string;
       systemInstruction?: string;
+      timeoutMs?: number;
+      totalBudgetMs?: number;
+      parser?: (text: string) => T;
     } = {}
-  ): Promise<{ text: string; modelUsed: string }> {
+  ): Promise<{ text: string; parsed?: T; modelUsed: string }> {
     const modelsToTry = [this.defaultModel, ...this.fallbackModels];
+    const perAttemptTimeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
+    const totalBudgetMs = options.totalBudgetMs ?? this.defaultTotalBudgetMs;
+    const deadline = Date.now() + totalBudgetMs;
     let lastError: any = null;
 
     for (const model of modelsToTry) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          logger.info({ model, attempt: attempt + 1 }, 'Calling Gemini API');
-          const response = await this.executeWithTimeout((abortSignal) =>
+      const remainingBudgetMs = deadline - Date.now();
+      if (remainingBudgetMs <= 1000) {
+        logger.warn({ totalBudgetMs }, 'Gemini fallback total time budget exhausted');
+        break;
+      }
+
+      const attemptTimeoutMs = Math.min(perAttemptTimeoutMs, remainingBudgetMs);
+
+      try {
+        logger.info({ model, timeoutMs: attemptTimeoutMs }, 'Calling Gemini API');
+        const response = await this.executeWithTimeout(
+          (abortSignal) =>
             this.ai.models.generateContent({
               model,
               contents,
               config: {
-                ...options,
+                responseMimeType: options.responseMimeType,
+                systemInstruction: options.systemInstruction,
                 abortSignal,
               },
-            })
-          );
+            }),
+          attemptTimeoutMs
+        );
 
-          if (response.text && response.text.trim()) {
-            return { text: response.text, modelUsed: model };
-          }
+        const text = response.text?.trim();
+        if (!text) {
           throw new Error(`Model ${model} returned an empty response`);
-        } catch (error: any) {
-          lastError = error;
-          const isTransient =
-            error?.message?.includes('503') ||
-            error?.message?.includes('429') ||
-            error?.message?.includes('high demand') ||
-            error?.status === 503 ||
-            error?.status === 429;
-
-          const isTimeout = error?.name === 'AbortError' || error?.message?.includes('timed out');
-
-          logger.warn(
-            { model, attempt: attempt + 1, error: error?.message || error, isTransient, isTimeout },
-            'Gemini call failed, evaluating retry or fallback'
-          );
-
-          if (isTransient && attempt === 0) {
-            // Transient demand spike: wait 800ms before one immediate retry
-            await new Promise((resolve) => setTimeout(resolve, 800));
-            continue;
-          }
-
-          // Move to next model in fallback chain
-          break;
         }
+
+        if (options.parser) {
+          const parsed = options.parser(text);
+          return { text, parsed, modelUsed: model };
+        }
+
+        return { text, modelUsed: model };
+      } catch (error: any) {
+        lastError = error;
+        const isTransient =
+          error?.message?.includes('503') ||
+          error?.message?.includes('429') ||
+          error?.message?.includes('high demand') ||
+          error?.status === 503 ||
+          error?.status === 429;
+        const isTimeout = error?.name === 'AbortError' || error?.message?.includes('timed out');
+
+        logger.warn(
+          { model, error: error?.message || error, isTransient, isTimeout },
+          'Gemini model call failed, falling back to next model'
+        );
       }
     }
 
@@ -183,26 +196,30 @@ export class AiService {
   }
 
   /**
-   * Generates structured JSON output using Gemini's native JSON mode.
+   * Generates structured JSON output using Gemini's native JSON mode with automatic model fallback.
    */
   public async generateJson<T = any>(
     prompt: string,
-    systemInstruction?: string
+    systemInstruction?: string,
+    options?: { timeoutMs?: number; totalBudgetMs?: number }
   ): Promise<T> {
     try {
       logger.info({ promptLength: prompt.length }, 'Sending JSON request to Gemini API');
-      const { text } = await this.generateContentWithFallback(prompt, {
+      const { parsed } = await this.generateContentWithFallback<T>(prompt, {
         responseMimeType: 'application/json',
         systemInstruction:
           systemInstruction ||
           'You are an expert DSA instructor. Output strictly valid JSON matching the requested schema. Do not include markdown code block formatting or conversational chatter.',
+        timeoutMs: options?.timeoutMs,
+        totalBudgetMs: options?.totalBudgetMs,
+        parser: (text) => parseGeminiJsonResponse(text) as T,
       });
-      return parseGeminiJsonResponse(text);
+      return parsed as T;
     } catch (error: any) {
       const isTimeout = error?.name === 'AbortError' || error?.message?.includes('timed out');
       logger.error({ error: error.message || error, isTimeout }, 'Error in generateJson');
       if (isTimeout) {
-        throw new InternalServerError('AI service request timed out');
+        throw new ServiceUnavailableError('AI service request timed out. Please try again.');
       }
       throw error;
     }

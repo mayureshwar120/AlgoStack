@@ -1,7 +1,7 @@
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware.js';
 import { flashcardsService } from './flashcards.service.js';
-import { UnauthorizedError } from '../../utils/errors.js';
+import { BadRequestError, UnauthorizedError } from '../../utils/errors.js';
 
 export const flashcardsController = {
   async getDecks(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -36,8 +36,16 @@ export const flashcardsController = {
 
       const problemId = String(req.params.problemId);
       const deckId = req.query.deckId ? String(req.query.deckId) : undefined;
+      let count: number | undefined;
+      if (req.query.count !== undefined) {
+        const parsed = Number(req.query.count);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 25) {
+          throw new BadRequestError('count must be an integer between 1 and 25');
+        }
+        count = parsed;
+      }
 
-      const result = await flashcardsService.getProblemCards(userId, problemId, deckId);
+      const result = await flashcardsService.getProblemCards(userId, problemId, deckId, count);
       res.json({ success: true, data: result });
     } catch (err) {
       next(err);
@@ -50,7 +58,16 @@ export const flashcardsController = {
       if (!userId) throw new UnauthorizedError();
 
       const problemId = String(req.params.problemId);
-      const result = await flashcardsService.addMoreCards(userId, problemId);
+      let count: number | undefined;
+      if (req.body?.count !== undefined) {
+        const parsed = Number(req.body.count);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 25) {
+          throw new BadRequestError('count must be an integer between 1 and 25');
+        }
+        count = parsed;
+      }
+
+      const result = await flashcardsService.addMoreCards(userId, problemId, count);
       res.json({ success: true, data: result });
     } catch (err) {
       next(err);
