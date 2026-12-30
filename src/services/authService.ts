@@ -23,6 +23,7 @@ interface AuthBackendResponseData {
 function persistSession(token: string, user: User) {
   localStorage.setItem(TOKEN_KEY, token);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
+  window.dispatchEvent(new CustomEvent('algostack:auth-updated'));
 }
 
 export const authService = {
@@ -87,6 +88,7 @@ export const authService = {
   async logout(): Promise<void> {
     await apiClient('/auth/logout', { method: 'POST' }).catch(() => {});
     localStorage.clear();
+    window.dispatchEvent(new CustomEvent('algostack:auth-logout'));
   },
 
   async forgotPassword(email: string): Promise<void> {

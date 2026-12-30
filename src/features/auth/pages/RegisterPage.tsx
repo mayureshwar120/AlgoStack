@@ -1,11 +1,12 @@
 import { FormEvent, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AuthCard } from '../components/AuthCard';
 import { OAuthButtons } from '../components/OAuthButtons';
 import { useAuthStore } from '../../../store/authStore';
 
 export function RegisterPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const register = useAuthStore((state) => state.register);
   const isLoading = useAuthStore((state) => state.isLoading);
   const error = useAuthStore((state) => state.error);
@@ -17,7 +18,9 @@ export function RegisterPage() {
     event.preventDefault();
     try {
       await register(name, email, password);
-      navigate('/dashboard');
+      const from = (location.state as { from?: { pathname: string; search?: string } } | null)?.from;
+      const redirectPath = from ? `${from.pathname}${from.search || ''}` : '/dashboard';
+      navigate(redirectPath, { replace: true });
     } catch {
       // On error, authStore sets the backend error message. Do NOT navigate to dashboard.
     }

@@ -1,7 +1,7 @@
 import { ExtensionResponse, LeetCodeProblem } from '../types/leetcode';
 
-const API_BASE = 'http://localhost:4000/api';
-const WEB_BASE = 'http://localhost:5173';
+const API_BASE = 'https://algostack-acxi.onrender.com/api';
+const WEB_BASE = 'https://algostack-nine.vercel.app';
 
 document.addEventListener('DOMContentLoaded', () => {
   initPopup();
@@ -49,6 +49,8 @@ async function initPopup(): Promise<void> {
   let activeToken: string | null = null;
   let activeUser: any = null;
   let resolvedVaultUrl: string = `${WEB_BASE}/vault`;
+  let isCheckingAuth = false;
+  const rejectedTokens = new Set<string>();
 
   // 1. Check Authentication Status
   await checkAuthStatus();
@@ -56,8 +58,26 @@ async function initPopup(): Promise<void> {
   // Listen to storage changes for real-time auth sync
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && (changes.algostack_token || changes.algostack_user)) {
+      if (area !== 'local' || (!changes.algostack_token && !changes.algostack_user)) return;
+      if (isCheckingAuth) return;
+
+      if (changes.algostack_token && !changes.algostack_token.newValue) {
+        const oldToken = changes.algostack_token.oldValue as string | undefined;
+        if (oldToken && rejectedTokens.has(oldToken)) {
+          return;
+        }
+        activeToken = null;
+        activeUser = null;
+        updateAuthUI(false, 'Connect');
+        return;
+      }
+
+      const newToken = changes.algostack_token?.newValue as string | undefined;
+      if (newToken && !rejectedTokens.has(newToken)) {
         checkAuthStatus();
+      } else if (changes.algostack_user?.newValue && activeToken) {
+        activeUser = changes.algostack_user.newValue;
+        updateAuthUI(true, activeUser?.name || activeUser?.email || 'Connected');
       }
     });
   }
@@ -104,33 +124,49 @@ async function initPopup(): Promise<void> {
     showEmptyState();
   }
 
+  function isAlgoStackTabUrl(url?: string): boolean {
+    if (!url) return false;
+    try {
+      const parsed = new URL(url);
+      return (
+        parsed.origin === WEB_BASE ||
+        parsed.hostname === 'algostack.com' ||
+        parsed.hostname.endsWith('.algostack.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Check whether the user is logged into AlgoStack
    */
   async function checkAuthStatus(): Promise<void> {
+    if (isCheckingAuth) return;
+    isCheckingAuth = true;
     try {
       const stored = await chrome.storage.local.get(['algostack_token', 'algostack_user']);
-      let token = stored.algostack_token;
+      let token = stored.algostack_token as string | undefined;
       let user = stored.algostack_user;
+      let tokenFromStorage = !!token;
+
+      if (token && rejectedTokens.has(token)) {
+        token = undefined;
+        tokenFromStorage = false;
+      }
 
       // If token not in storage, query any open AlgoStack tab directly
       if (!token) {
         const allTabs = await chrome.tabs.query({});
-        const algoTabs = allTabs.filter(
-          (t) =>
-            t.url &&
-            (t.url.includes('localhost:5173') ||
-              t.url.includes('127.0.0.1:5173') ||
-              t.url.includes('algostack.com'))
-        );
+        const algoTabs = allTabs.filter((t) => isAlgoStackTabUrl(t.url));
         for (const t of algoTabs) {
           if (t.id) {
             try {
               const res: any = await chrome.tabs.sendMessage(t.id, { type: 'REQUEST_AUTH_SYNC' });
-              if (res?.session?.token) {
-                token = res.session.token;
+              const candidateToken = res?.session?.token as string | undefined;
+              if (candidateToken && !rejectedTokens.has(candidateToken)) {
+                token = candidateToken;
                 user = res.session.user;
-                await chrome.storage.local.set({ algostack_token: token, algostack_user: user });
                 break;
               }
             } catch {
@@ -151,22 +187,46 @@ async function initPopup(): Promise<void> {
             const json = await res.json();
             activeUser = json.data || user;
             activeToken = token;
+            await chrome.storage.local.set({
+              algostack_token: token,
+              algostack_user: activeUser,
+              algostack_auth_updated_at: Date.now(),
+            });
+            if (
+              validationAlert &&
+              !validationAlert.classList.contains('hidden') &&
+              btnReconnect &&
+              !btnReconnect.classList.contains('hidden')
+            ) {
+              validationAlert.classList.add('hidden');
+              btnReconnect.classList.add('hidden');
+            }
             updateAuthUI(true, activeUser?.name || activeUser?.email || 'Connected');
             return;
           } else if (res.status === 401) {
-            // Token expired
-            await chrome.storage.local.remove(['algostack_token', 'algostack_user']);
+            // Token expired or revoked
+            rejectedTokens.add(token);
+            await chrome.storage.local.remove(['algostack_token', 'algostack_user', 'algostack_auth_updated_at']);
             activeToken = null;
             activeUser = null;
             updateAuthUI(false, 'Session Expired');
+            showAlert('Your AlgoStack session has expired. Please reconnect.', 'warning', true);
+            return;
+          } else if (tokenFromStorage) {
+            // Transient server error (e.g. 502/503): keep cached connection tentatively
+            activeToken = token;
+            activeUser = user;
+            updateAuthUI(true, user?.name || user?.email || 'Connected');
             return;
           }
         } catch {
           // Backend offline or unreachable: if we have cached token, assume tentative connection
-          activeToken = token;
-          activeUser = user;
-          updateAuthUI(true, user?.name || user?.email || 'Connected');
-          return;
+          if (tokenFromStorage) {
+            activeToken = token;
+            activeUser = user;
+            updateAuthUI(true, user?.name || user?.email || 'Connected');
+            return;
+          }
         }
       }
 
@@ -175,6 +235,8 @@ async function initPopup(): Promise<void> {
       updateAuthUI(false, 'Connect');
     } catch {
       updateAuthUI(false, 'Connect');
+    } finally {
+      isCheckingAuth = false;
     }
   }
 
@@ -199,7 +261,10 @@ async function initPopup(): Promise<void> {
         : Math.random().toString(36).substring(2);
 
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      await chrome.storage.local.set({ extension_auth_state: state });
+      await chrome.storage.local.set({
+        extension_auth_state: state,
+        extension_auth_state_created_at: Date.now(),
+      });
     }
 
     chrome.tabs.create({ url: `${WEB_BASE}/extension/connect?state=${encodeURIComponent(state)}` });
@@ -399,9 +464,11 @@ async function initPopup(): Promise<void> {
 
         if (!response.ok) {
           if (response.status === 401) {
-            await chrome.storage.local.remove(['algostack_token', 'algostack_user']);
+            if (activeToken) rejectedTokens.add(activeToken);
+            await chrome.storage.local.remove(['algostack_token', 'algostack_user', 'algostack_auth_updated_at']);
             activeToken = null;
-            updateAuthUI(false, 'Connect');
+            activeUser = null;
+            updateAuthUI(false, 'Session Expired');
             showAlert('Your AlgoStack session has expired. Please reconnect.', 'error', true);
           } else {
             const errorMsg = resJson?.message || resJson?.error || 'Failed to import problem.';

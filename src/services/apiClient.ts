@@ -30,7 +30,12 @@ export async function apiClient<T>(path: string, options: RequestInit = {}): Pro
       localStorage.removeItem('recallhub_session_user');
       localStorage.removeItem('procode_session_token');
       localStorage.removeItem('procode_session_user');
-      window.location.href = '/login';
+      if (
+        !window.location.pathname.startsWith('/extension/connect') &&
+        window.location.pathname !== '/login'
+      ) {
+        window.location.href = '/login';
+      }
     }
     const body = await response.json().catch(() => ({ message: 'Request failed' }));
     const message = body.message || body.error || 'Request failed';

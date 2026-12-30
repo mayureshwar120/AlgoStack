@@ -63,7 +63,7 @@ export function LoginPage() {
       <OAuthButtons />
       <div className="auth-links" style={{ display: 'flex', flexDirection: 'column', gap: '12px', alignItems: 'center', marginTop: '16px' }}>
         <div style={{ display: 'flex', gap: '16px', justifyContent: 'center', width: '100%' }}>
-          <Link to="/register">Create account</Link>
+          <Link to="/register" state={location.state}>Create account</Link>
         </div>
         <Link to="/" style={{ fontSize: '13px', color: 'var(--color-accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px', marginTop: '4px' }}>
           ← Back to Landing Page

@@ -24,17 +24,28 @@ export function ExtensionConnectPage() {
   const hydrate = useAuthStore((s) => s.hydrate);
 
   const [status, setStatus] = useState<'checking_auth' | 'authorizing' | 'connected' | 'error'>('checking_auth');
+  const [isAuthVerified, setIsAuthVerified] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
 
-  // 1. Ensure user is hydrated
+  // 1. Ensure user session is hydrated and verified with backend
   useEffect(() => {
-    hydrate();
+    let isMounted = true;
+    hydrate().finally(() => {
+      if (isMounted) {
+        setIsAuthVerified(true);
+      }
+    });
+    return () => {
+      isMounted = false;
+    };
   }, [hydrate]);
 
-  // 2. Redirect to login if unauthenticated
+  // 2. Redirect to login if unauthenticated or expired
   useEffect(() => {
+    if (!isAuthVerified) return;
+
     const localToken = token || localStorage.getItem('recallhub_session_token') || localStorage.getItem('procode_session_token');
-    if (!isAuthenticated && !localToken) {
+    if (!isAuthenticated || !localToken) {
       navigate('/login', {
         replace: true,
         state: { from: location },
@@ -42,14 +53,71 @@ export function ExtensionConnectPage() {
     } else if (status === 'checking_auth') {
       setStatus('authorizing');
     }
-  }, [isAuthenticated, token, location, navigate, status]);
+  }, [isAuthVerified, isAuthenticated, token, location, navigate, status]);
 
   // 3. Initiate handshake when authorized
   useEffect(() => {
     if (status !== 'authorizing') return;
 
     let isMounted = true;
-    let fallbackTimeout: any = null;
+    let extensionAcked = false;
+    let retryInterval: ReturnType<typeof setInterval> | null = null;
+    let detectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let exchangeTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const clearAllTimers = () => {
+      if (retryInterval) {
+        clearInterval(retryInterval);
+        retryInterval = null;
+      }
+      if (detectTimeout) {
+        clearTimeout(detectTimeout);
+        detectTimeout = null;
+      }
+      if (exchangeTimeout) {
+        clearTimeout(exchangeTimeout);
+        exchangeTimeout = null;
+      }
+    };
+
+    // Listen for extension acknowledgement, confirmation, or error
+    const handleMessage = (event: MessageEvent) => {
+      if (event.source !== window || event.origin !== window.location.origin) return;
+      if (event.data?.source !== 'algostack-extension') return;
+
+      if (event.data?.type === 'ALGOSTACK_EXTENSION_ACK') {
+        extensionAcked = true;
+        if (retryInterval) {
+          clearInterval(retryInterval);
+          retryInterval = null;
+        }
+        if (detectTimeout) {
+          clearTimeout(detectTimeout);
+          detectTimeout = null;
+        }
+        if (!exchangeTimeout) {
+          exchangeTimeout = setTimeout(() => {
+            if (isMounted) {
+              setErrorMessage('Extension authorization timed out while contacting the server. Please try again.');
+              setStatus('error');
+            }
+          }, 20000);
+        }
+      } else if (event.data?.type === 'ALGOSTACK_EXTENSION_CONNECTED') {
+        clearAllTimers();
+        if (isMounted) {
+          setStatus('connected');
+        }
+      } else if (event.data?.type === 'ALGOSTACK_EXTENSION_ERROR') {
+        clearAllTimers();
+        if (isMounted) {
+          setErrorMessage(event.data?.message || 'Unable to connect to AlgoStack extension. Please try again.');
+          setStatus('error');
+        }
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
 
     const performHandshake = async () => {
       try {
@@ -63,7 +131,6 @@ export function ExtensionConnectPage() {
 
         const { code } = res.data;
 
-        // Post message to window for content script (algostackBridge.ts)
         const payload = {
           source: 'algostack-web',
           type: 'ALGOSTACK_EXTENSION_CONNECT',
@@ -71,51 +138,53 @@ export function ExtensionConnectPage() {
           state: stateParam,
         };
 
-        window.postMessage(payload, '*');
+        window.postMessage(payload, window.location.origin);
 
-        // Also broadcast custom event in case postMessage is delayed
-        window.dispatchEvent(
-          new CustomEvent('algostack:extension-connect', {
-            detail: payload,
-          })
-        );
-
-        // Fallback: If content script processed code, mark connected
-        fallbackTimeout = setTimeout(() => {
-          if (isMounted) {
-            setStatus('connected');
+        // Retry posting until extension content script acknowledges receipt (in case document_idle is still loading)
+        retryInterval = setInterval(() => {
+          if (!isMounted || extensionAcked) {
+            if (retryInterval) {
+              clearInterval(retryInterval);
+              retryInterval = null;
+            }
+            return;
           }
-        }, 1200);
+          window.postMessage(payload, window.location.origin);
+        }, 300);
+
+        // Fail clearly if the extension content script never responds
+        detectTimeout = setTimeout(() => {
+          if (isMounted && !extensionAcked) {
+            clearAllTimers();
+            setErrorMessage(
+              'AlgoStack Chrome extension was not detected. Make sure the extension is installed, enabled, and up to date, then try again.'
+            );
+            setStatus('error');
+          }
+        }, 4000);
       } catch (err: any) {
         if (!isMounted) return;
+        if (err?.status === 401) {
+          navigate('/login', {
+            replace: true,
+            state: { from: location },
+          });
+          return;
+        }
         console.error('[AlgoStack] Extension authorization error:', err);
         setErrorMessage(err?.message || 'Failed to authorize extension');
         setStatus('error');
       }
     };
 
-    // Listen for extension confirmation
-    const handleMessage = (event: MessageEvent) => {
-      if (
-        event.data?.source === 'algostack-extension' &&
-        event.data?.type === 'ALGOSTACK_EXTENSION_CONNECTED'
-      ) {
-        if (fallbackTimeout) clearTimeout(fallbackTimeout);
-        if (isMounted) {
-          setStatus('connected');
-        }
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
     performHandshake();
 
     return () => {
       isMounted = false;
-      if (fallbackTimeout) clearTimeout(fallbackTimeout);
+      clearAllTimers();
       window.removeEventListener('message', handleMessage);
     };
-  }, [status, stateParam]);
+  }, [status, stateParam, location, navigate]);
 
   const handleRetry = () => {
     setErrorMessage('');
@@ -128,7 +197,7 @@ export function ExtensionConnectPage() {
       subtitle="Connect your AlgoStack LeetCode Companion extension."
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', width: '100%', marginTop: '8px' }}>
-        {status === 'authorizing' && (
+        {(status === 'checking_auth' || status === 'authorizing') && (
           <div
             style={{
               display: 'flex',
@@ -159,11 +228,13 @@ export function ExtensionConnectPage() {
             `}</style>
             <div>
               <p style={{ fontWeight: 600, fontSize: '15px', color: 'var(--color-text-primary)' }}>
-                Connecting to extension...
+                {status === 'checking_auth' ? 'Verifying session...' : 'Connecting to extension...'}
               </p>
-              <p style={{ fontSize: '13px', color: 'var(--color-text-muted, #94a3b8)', marginTop: '4px' }}>
-                Authorizing session for <strong style={{ color: 'var(--color-text-primary)' }}>{user?.name || user?.email}</strong>
-              </p>
+              {status === 'authorizing' && (
+                <p style={{ fontSize: '13px', color: 'var(--color-text-muted, #94a3b8)', marginTop: '4px' }}>
+                  Authorizing session for <strong style={{ color: 'var(--color-text-primary)' }}>{user?.name || user?.email}</strong>
+                </p>
+              )}
             </div>
           </div>
         )}
